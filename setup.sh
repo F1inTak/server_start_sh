@@ -100,6 +100,8 @@ done
 INSTALL_XUI=no;     [[ "$PANEL" == "xui"     ]] && INSTALL_XUI=yes
 INSTALL_HIDDIFY=no; [[ "$PANEL" == "hiddify" ]] && INSTALL_HIDDIFY=yes
 UFW_ENABLE=no;  yn "Включить файрвол ufw?" "n" && UFW_ENABLE=yes
+INSTALL_F2B=no; yn "Установить fail2ban (банить SSH-брутфорс)?" "y" && INSTALL_F2B=yes
+ENABLE_BBR=no;  yn "Включить TCP-ботинку BBR?" "y" && ENABLE_BBR=yes
 
 echo
 info "Проверка:"
@@ -111,6 +113,8 @@ echo "  откл. пароль:   $DISABLE_PW"
 panel_name() { case "$1" in xui) echo "3x-ui" ;; hiddify) echo "Hiddify Manager" ;; *) echo "не ставится" ;; esac; }
 echo "  панель:         $(panel_name "$PANEL")"
 echo "  ufw:            $UFW_ENABLE"
+echo "  fail2ban:       $INSTALL_F2B"
+echo "  bbr:            $ENABLE_BBR"
 echo
 yn "Начать?" "y" || { info "Отменено."; exit 0; }
 echo
@@ -183,6 +187,49 @@ else
   systemctl restart ssh 2>/dev/null || systemctl restart sshd || true
 fi
 
+if [[ "$INSTALL_F2B" == "yes" ]]; then
+  info "Установка fail2ban..."
+  apt-get install -y fail2ban
+  # свой drop-in в jail.d — не трогаем возможный пользовательский jail.local;
+  # в отличие от инсталлятора 3x-ui, сам jail включаем сразу
+  CLIENT_IP="${SSH_CLIENT%% *}" # если запускаем по SSH — адрес клиента, чтобы не забанить себя
+  mkdir -p /etc/fail2ban/jail.d
+  IGNOREIP="ignoreip = 127.0.0.1/8 ::1"
+  [[ -n "$CLIENT_IP" ]] && IGNOREIP="ignoreip = 127.0.0.1/8 ::1 $CLIENT_IP"
+  cat > /etc/fail2ban/jail.d/99-server-setup.conf <<EOF
+[DEFAULT]
+backend  = auto
+$IGNOREIP
+
+[sshd]
+enabled  = true
+port     = $SSH_PORT
+maxretry = 5
+findtime = 10m
+bantime  = 24h
+EOF
+  systemctl enable --now fail2ban
+  systemctl restart fail2ban
+  info "fail2ban включен (бан после 5 неудач за 10 минут на 24ч)."
+fi
+
+if [[ "$ENABLE_BBR" == "yes" ]]; then
+  info "Включение BBR..."
+  modprobe tcp_bbr 2>/dev/null
+  if ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
+    warn "В ядре нет BBR (нужен Linux 4.9+), пропускаю."
+  else
+    echo tcp_bbr > /etc/modules-load.d/bbr.conf # на случай модульного ядра — грузим на каждом буте
+    # fq нужен для корректного pacing-а BBR
+    cat > /etc/sysctl.d/99-bbr.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+    sysctl --system >/dev/null
+    info "Текущий congestion control: $(sysctl -n net.ipv4.tcp_congestion_control)"
+  fi
+fi
+
 if [[ "$INSTALL_XUI" == "yes" ]]; then
   info "Установка 3x-ui..."
   bash <(curl -Ls https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh)
@@ -224,4 +271,8 @@ echo
 info "Готово."
 warn "ВАЖНО: не закрывайте текущую сессию. В НОВОМ терминале проверьте вход:"
 warn "  ssh -p $SSH_PORT <user>@<ip_сервера>"
-warn "Если вход работает — закрой старую сессию. fail2ban (если не ставил панель) рекомендуем доустановить."
+if [[ "$INSTALL_F2B" == "yes" ]]; then
+  warn "Если вход работает — закрой старую сессию. Статус fail2ban: fail2ban-client status sshd"
+else
+  warn "Если вход работает — закрой старую сессию. Для защиты от SSH-ботов рекомендуем fail2ban."
+fi

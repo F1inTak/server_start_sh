@@ -81,7 +81,24 @@ if yn "Отключить авторизацию по паролю в SSH?" "n";
   fi
 fi
 
-INSTALL_XUI=no; yn "Установить панель 3x-ui?" "n" && INSTALL_XUI=yes
+# Выбор панели: 3x-ui и Hiddify Manager конфликтуют (Hiddify забирает 80/443
+# и ломает другие панели на сервере), поэтому ставим не больше одной.
+PANEL=none
+echo "Какую панель установить?"
+echo "  0 — не устанавливать"
+echo "  1 — 3x-ui"
+echo "  2 — Hiddify Manager"
+while true; do
+  read -r -p "Ваш выбор [0]: " PANEL_CHOICE
+  case "${PANEL_CHOICE:-0}" in
+    0) PANEL=none;    break ;;
+    1) PANEL=xui;     break ;;
+    2) PANEL=hiddify; break ;;
+    *) warn "Выберите 0, 1 или 2" ;;
+  esac
+done
+INSTALL_XUI=no;     [[ "$PANEL" == "xui"     ]] && INSTALL_XUI=yes
+INSTALL_HIDDIFY=no; [[ "$PANEL" == "hiddify" ]] && INSTALL_HIDDIFY=yes
 UFW_ENABLE=no;  yn "Включить файрвол ufw?" "n" && UFW_ENABLE=yes
 
 echo
@@ -91,7 +108,8 @@ echo "  группа sudo:    $ADD_SUDO"
 echo "  ssh-порт:       $SSH_PORT"
 echo "  ssh-ключи:      ${#SSH_KEYS[@]} шт."
 echo "  откл. пароль:   $DISABLE_PW"
-echo "  3x-ui:          $INSTALL_XUI"
+panel_name() { case "$1" in xui) echo "3x-ui" ;; hiddify) echo "Hiddify Manager" ;; *) echo "не ставится" ;; esac; }
+echo "  панель:         $(panel_name "$PANEL")"
 echo "  ufw:            $UFW_ENABLE"
 echo
 yn "Начать?" "y" || { info "Отменено."; exit 0; }
@@ -175,12 +193,29 @@ if [[ "$INSTALL_XUI" == "yes" ]]; then
   warn "Порты inbound-ов xray нужно открыть вручную: ufw allow <порт>/tcp"
 fi
 
+if [[ "$INSTALL_HIDDIFY" == "yes" ]]; then
+  info "Установка Hiddify Manager..."
+  warn "Hiddify перенастраивает сервер под себя и требует порты 80/443 — сайтам и другим панелям на этой машине будет конец."
+  warn "Установка интерактивная: в конце инсталлятор покажет админ-ссылку — сохраните её."
+  bash <(curl -Ls https://i.hiddify.com/release)
+  # согласно докам, при утере ссылки её можно показать повторно командой hiddify admin
+  warn "Если админ-ссылка потеряна: hiddify admin"
+fi
+
 if [[ "$UFW_ENABLE" == "yes" ]]; then
   info "Настраиваю и включаю ufw..."
   ufw default deny incoming
   ufw default allow outgoing
   ufw allow "$SSH_PORT"/tcp comment 'SSH'
   [[ "$INSTALL_XUI" == "yes" ]] && ufw allow "$XUI_PORT"/tcp comment '3x-ui panel'
+  if [[ "$INSTALL_HIDDIFY" == "yes" ]]; then
+    # панель Hiddify и выпуск TLS-сертификатов работают на 80/443
+    ufw allow 80/tcp  comment 'hiddify ssl-cert'
+    ufw allow 443/tcp comment 'hiddify panel'
+    warn "У Hiddify свой файрвол на iptables (без ufw). Включать его в настройках панели"
+    warn "поверх ufw не советую: два менеджера правил + netfilter-persistent могут запутать"
+    warn "порядок правил и их сохранение при загрузке. Либо ufw от скрипта, либо firewall панели."
+  fi
   ufw --force enable
   ufw status verbose
 fi
@@ -189,4 +224,4 @@ echo
 info "Готово."
 warn "ВАЖНО: не закрывайте текущую сессию. В НОВОМ терминале проверьте вход:"
 warn "  ssh -p $SSH_PORT <user>@<ip_сервера>"
-warn "Если вход работает — закрой старую сессию. fail2ban (если не ставил 3x-ui) рекомендуем доустановить."
+warn "Если вход работает — закрой старую сессию. fail2ban (если не ставил панель) рекомендуем доустановить."

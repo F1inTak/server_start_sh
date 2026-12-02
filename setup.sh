@@ -26,8 +26,22 @@ yn() { # yn "вопрос" "y|n по умолчанию"
 [[ $EUID -eq 0 ]] || { err "Запустите скрипт от root (sudo ./setup.sh)"; exit 1; }
 command -v apt-get >/dev/null 2>&1 || { err "Скрипт только для Debian/Ubuntu (apt)"; exit 1; }
 
-# DEBUG=1 ./setup.sh  или  ./setup.sh --debug  — пострасировать каждый шаг в лог
-if [[ "${1:-}" == "--debug" || -n "${DEBUG:-}" ]]; then
+# Флаги:  --debug  — пострасировать каждый шаг в лог (или DEBUG=1 ./setup.sh)
+#         --check  — только обзор состояния машины, без изменений
+#         -clean   — снести настроенное скриптом (панели, fail2ban, правила ufw, BBR)
+#                    и развернуть заново по ответам на вопросы. Пользователей, их
+#                    файлы и ssh-конфиг НЕ трогает (иначе есть риск отвалиться от SSH).
+CHECK=no; CLEAN=no
+for arg in "$@"; do
+  case "$arg" in
+    --debug)      DEBUG=1 ;;
+    --check)      CHECK=yes ;;
+    -clean|--clean) CLEAN=yes ;;
+    *) warn "Неизвестный флаг: $arg" ;;
+  esac
+done
+
+if [[ -n "${DEBUG:-}" ]]; then
   LOG=/root/server-setup-debug.log
   exec 2> >(tee "$LOG" >&2)
   PS4='+ $(date +%T) ${BASH_SOURCE##*/}:${LINENO}: '
@@ -54,7 +68,54 @@ show_state() {
   echo "  fail2ban:            $( [[ $HAS_F2B     == yes ]] && echo установлен || echo не установлен )"
   echo "  BBR:                 $( [[ $BBR_ACTIVE  == yes ]] && echo включен || echo выключен )"
 }
-[[ "${1:-}" == "--check" ]] && { show_state; exit 0; }
+[[ "$CHECK" == "yes" ]] && { show_state; exit 0; }
+
+# Сносит то, что умеет ставить скрипт, — для чистой переустановки (-clean).
+# Всё терпимо к ошибкам: любой из компонентов может уже отсутствовать.
+do_clean() {
+  warn "РЕЖИМ CLEAN: удаляю настроенное скриптом..."
+  if [[ -d /opt/hiddify-manager ]]; then
+    info "Удаляю Hiddify Manager (штатный uninstall.sh с purge)..."
+    # i.hiddify.com/uninstall сейчас битый, но скрипт лежит в самой установке
+    bash /opt/hiddify-manager/scripts/uninstall.sh purge || {
+      warn "Штатный uninstall не отработал — довожу вручную..."
+      for s in $(systemctl list-unit-files --no-legend 2>/dev/null | awk '/^(hiddify|netdata)/ {print $1}'); do
+        systemctl kill "$s" 2>/dev/null
+        systemctl disable --now "$s" 2>/dev/null
+      done
+      rm -rf /opt/hiddify-manager /etc/cron.d/hiddify*
+      rm -f /usr/bin/hiddify /etc/profile.d/hiddify.sh /etc/bash_completion.d/hiddify
+    }
+  fi
+  if systemctl list-unit-files --no-legend 2>/dev/null | grep -q '^x-ui'; then
+    info "Удаляю 3x-ui..."
+    systemctl stop x-ui 2>/dev/null
+    systemctl disable x-ui 2>/dev/null
+    rm -rf /etc/systemd/system/x-ui.service.d /usr/local/x-ui
+    rm -f /etc/systemd/system/x-ui.service /usr/bin/x-ui /usr/local/bin/x-ui
+    # jail/filter из инсталлятора 3x-ui (наш 99-server-setup.conf снесём ниже с fail2ban)
+    rm -f /etc/fail2ban/jail.d/x-ui* /etc/fail2ban/filter.d/x-ui*
+    systemctl daemon-reload
+  fi
+  if dpkg -s fail2ban &>/dev/null; then
+    info "Сношу fail2ban..."
+    systemctl stop fail2ban 2>/dev/null
+    apt-get purge -y fail2ban
+    rm -f /etc/fail2ban/jail.d/99-server-setup.conf
+  fi
+  if command -v ufw &>/dev/null; then
+    info "Сбрасываю ufw (ВСЕ правила, не только добавленные скриптом)..."
+    ufw --force reset
+  fi
+  if [[ -f /etc/sysctl.d/99-bbr.conf ]]; then
+    info "Отключаю BBR..."
+    rm -f /etc/sysctl.d/99-bbr.conf /etc/modules-load.d/bbr.conf
+    sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1
+    sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1
+  fi
+  apt-get autoremove -y >/dev/null 2>&1
+  warn "Пользователей, их файлы и ssh-конфиг не трогал; drop-in SSH ниже перезапишется по ответам."
+}
 
 # ------------------------------- ВОПРОСЫ ------------------------------------
 
@@ -124,10 +185,11 @@ while true; do
   esac
 done
 # переустановка живой панели = её рестарт и пересборка конфигов, делаем только по явному «y»
-if [[ "$PANEL" == "xui" && "$HAS_XUI" == "yes" ]]; then
+# (в режиме -clean панель всё равно будет снесена, поэтому не спрашиваем)
+if [[ "$PANEL" == "xui" && "$HAS_XUI" == "yes" && "$CLEAN" == "no" ]]; then
   yn "3x-ui уже установлен — переустановить/обновить (панель рестартует)?" "n" || PANEL=none
 fi
-if [[ "$PANEL" == "hiddify" && "$HAS_HIDDIFY" == "yes" ]]; then
+if [[ "$PANEL" == "hiddify" && "$HAS_HIDDIFY" == "yes" && "$CLEAN" == "no" ]]; then
   yn "Hiddify уже установлен — инсталлятор поверх обновит его (панель рестартует). Продолжить?" "n" || PANEL=none
 fi
 INSTALL_XUI=no;     [[ "$PANEL" == "xui"     ]] && INSTALL_XUI=yes
@@ -154,8 +216,16 @@ echo "  панель:         $(panel_name "$PANEL")"
 echo "  ufw:            $UFW_ENABLE"
 echo "  fail2ban:       $INSTALL_F2B"
 echo "  bbr:            $ENABLE_BBR"
+echo "  clean:          $CLEAN"
 echo
 yn "Начать?" "y" || { info "Отменено."; exit 0; }
+if [[ "$CLEAN" == "yes" ]]; then
+  echo
+  warn "ВНИМАНИЕ: clean-режим удалит панели ВМЕСТЕ с их настройками"
+  warn "(inbound-ы, пользователи панелей, issued-ссылки), fail2ban, все правила ufw и BBR."
+  read -r -p "Для продолжения введите DELETE: " CONFIRM
+  [[ "$CONFIRM" == "DELETE" ]] || { info "Отменено."; exit 0; }
+fi
 echo
 
 # ------------------------------- ПРИМЕНЕНИЕ ----------------------------------
@@ -166,6 +236,10 @@ apt-get upgrade -y
 
 info "Установка пакетов..."
 apt-get install -y sudo curl git htop btop micro openssh-server ufw
+
+# чистка старых компонентов — до установки новых, но после базовых пакетов
+# (нужны systemctl/dpkg; apt уже обновлён выше)
+[[ "$CLEAN" == "yes" ]] && do_clean
 
 for user in "${USERS[@]}"; do
   if id "$user" &>/dev/null; then

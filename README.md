@@ -15,6 +15,24 @@
 
 ## Запуск
 
+Одной строкой прямо на сервере (repo публичный):
+
+```bash
+bash <(curl -Ls https://raw.githubusercontent.com/F1inTak/server_start_sh/main/setup.sh)
+```
+
+Отладочный лог каждого шага (пишется в `/root/server-setup-debug.log`):
+
+```bash
+bash <(curl -Ls https://raw.githubusercontent.com/F1inTak/server_start_sh/main/setup.sh) --debug
+```
+
+Важно: нужен именно `bash <(curl …)`, а не `curl … | bash`. Скрипт задает вопросы
+через `read` из stdin; при `| bash` в stdin приходит текст скрипта, и `read`
+съедал бы его строки вместо ответов с клавиатуры.
+
+Классический вариант — скопировать и запустить:
+
 ```bash
 # Скопировать на сервер:
 scp setup.sh root@<ip>:/root/

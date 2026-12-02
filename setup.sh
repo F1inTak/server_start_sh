@@ -35,9 +35,32 @@ if [[ "${1:-}" == "--debug" || -n "${DEBUG:-}" ]]; then
   info "Отладка включена, лог: $LOG"
 fi
 
+# --------------------------- ДИАГНОСТИКА МАШИНЫ ------------------------------
+# Скрипт можно запускать повторно: сначала смотрим, что уже есть, и подстраиваем
+# вопросы/дефолты. ./setup.sh --check — только этот обзор, без изменений.
+HAS_XUI=no;     systemctl list-unit-files --no-legend 2>/dev/null | grep -q '^x-ui' && HAS_XUI=yes
+HAS_HIDDIFY=no; { systemctl list-unit-files --no-legend 2>/dev/null | grep -q '^hiddify' || [[ -d /opt/hiddify-manager ]]; } && HAS_HIDDIFY=yes
+HAS_F2B=no;     dpkg -s fail2ban &>/dev/null && HAS_F2B=yes
+UFW_ACTIVE=no;  ufw status 2>/dev/null | grep -q '^Status: active' && UFW_ACTIVE=yes
+BBR_ACTIVE=no;  [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ]] && BBR_ACTIVE=yes
+SSH_DROPIN=no;  [[ -f /etc/ssh/sshd_config.d/99-server-setup.conf ]] && SSH_DROPIN=yes
+
+show_state() {
+  info "Текущее состояние машины:"
+  echo "  ssh drop-in скрипта: $( [[ $SSH_DROPIN  == yes ]] && echo "есть (перезапишется)" || echo нет )"
+  echo "  ufw:                 $( [[ $UFW_ACTIVE  == yes ]] && echo включен || echo выключен )"
+  echo "  3x-ui:               $( [[ $HAS_XUI     == yes ]] && echo установлен || echo не установлен )"
+  echo "  Hiddify Manager:     $( [[ $HAS_HIDDIFY == yes ]] && echo установлен || echo не установлен )"
+  echo "  fail2ban:            $( [[ $HAS_F2B     == yes ]] && echo установлен || echo не установлен )"
+  echo "  BBR:                 $( [[ $BBR_ACTIVE  == yes ]] && echo включен || echo выключен )"
+}
+[[ "${1:-}" == "--check" ]] && { show_state; exit 0; }
+
 # ------------------------------- ВОПРОСЫ ------------------------------------
 
 echo "=== Базовая настройка сервера ==="
+show_state
+echo
 read -r -p "Пользователи для создания (через запятую): " USERS_RAW
 IFS=',' read -ra USERS <<< "$USERS_RAW"
 for i in "${!USERS[@]}"; do
@@ -48,8 +71,11 @@ done
 
 ADD_SUDO=no; yn "Добавить их в группу sudo?" "n" && ADD_SUDO=yes
 
-read -r -p "SSH-порт [22]: " SSH_PORT
-SSH_PORT="${SSH_PORT:-22}"
+# при повторном запуске дефолтом должен быть текущий порт, иначе Enter вернет всё на 22
+CUR_SSH_PORT="$(sshd -T 2>/dev/null | awk '/^port /{print $2}' | head -1)"
+DEF_SSH_PORT="${CUR_SSH_PORT:-22}"
+read -r -p "SSH-порт [$DEF_SSH_PORT]: " SSH_PORT
+SSH_PORT="${SSH_PORT:-$DEF_SSH_PORT}"
 [[ "$SSH_PORT" =~ ^[0-9]+$ ]] && (( SSH_PORT >= 1 && SSH_PORT <= 65535 )) \
   || { err "Некорректный порт: $SSH_PORT"; exit 1; }
 
@@ -86,8 +112,8 @@ fi
 PANEL=none
 echo "Какую панель установить?"
 echo "  0 — не устанавливать"
-echo "  1 — 3x-ui"
-echo "  2 — Hiddify Manager"
+echo "  1 — 3x-ui$( [[ $HAS_XUI == yes ]] && echo '      (уже установлен)' )"
+echo "  2 — Hiddify Manager$( [[ $HAS_HIDDIFY == yes ]] && echo '   (уже установлен)' )"
 while true; do
   read -r -p "Ваш выбор [0]: " PANEL_CHOICE
   case "${PANEL_CHOICE:-0}" in
@@ -97,11 +123,24 @@ while true; do
     *) warn "Выберите 0, 1 или 2" ;;
   esac
 done
+# переустановка живой панели = её рестарт и пересборка конфигов, делаем только по явному «y»
+if [[ "$PANEL" == "xui" && "$HAS_XUI" == "yes" ]]; then
+  yn "3x-ui уже установлен — переустановить/обновить (панель рестартует)?" "n" || PANEL=none
+fi
+if [[ "$PANEL" == "hiddify" && "$HAS_HIDDIFY" == "yes" ]]; then
+  yn "Hiddify уже установлен — инсталлятор поверх обновит его (панель рестартует). Продолжить?" "n" || PANEL=none
+fi
 INSTALL_XUI=no;     [[ "$PANEL" == "xui"     ]] && INSTALL_XUI=yes
 INSTALL_HIDDIFY=no; [[ "$PANEL" == "hiddify" ]] && INSTALL_HIDDIFY=yes
-UFW_ENABLE=no;  yn "Включить файрвол ufw?" "n" && UFW_ENABLE=yes
-INSTALL_F2B=no; yn "Установить fail2ban (банить SSH-брутфорс)?" "y" && INSTALL_F2B=yes
-ENABLE_BBR=no;  yn "Включить TCP-ботинку BBR?" "y" && ENABLE_BBR=yes
+
+[[ "$UFW_ACTIVE" == "yes" ]] && warn "ufw уже включен — шаг только досвопит недостающие порты (дублей правил не будет)."
+UFW_ENABLE=no;  yn "Применить настройки ufw?" "n" && UFW_ENABLE=yes
+
+[[ "$HAS_F2B" == "yes" ]] && warn "fail2ban уже установлен — скрипт перезапишет лишь свой drop-in jail.d/99-server-setup.conf."
+INSTALL_F2B=no; yn "Установить/настроить fail2ban (банить SSH-брутфорс)?" "$( [[ $HAS_F2B == yes ]] && echo n || echo y )" && INSTALL_F2B=yes
+
+[[ "$BBR_ACTIVE" == "yes" ]] && warn "BBR уже включен."
+ENABLE_BBR=no;  yn "Включить TCP-ботинку BBR?" "$( [[ $BBR_ACTIVE == yes ]] && echo n || echo y )" && ENABLE_BBR=yes
 
 echo
 info "Проверка:"
